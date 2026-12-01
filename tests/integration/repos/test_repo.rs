@@ -33,13 +33,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
+use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
 #[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectAssociateCompletionPortInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject,
 };
+#[cfg(windows)]
+use windows_sys::Win32::System::SystemServices::JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
@@ -89,13 +97,42 @@ struct DaemonProcess {
 }
 
 #[cfg(windows)]
-struct TestDaemonJob {
+pub(crate) struct TestDaemonJob {
     handle: HANDLE,
+    memory_events: Option<OwnedHandle>,
 }
 
 #[cfg(windows)]
 impl TestDaemonJob {
     fn new() -> Self {
+        Self::new_with_memory_limit(None)
+    }
+
+    pub(crate) fn limit_daemon_memory(pid: u32, process_limit: usize) -> Self {
+        let mut job = Self::new_with_memory_limit(Some(process_limit));
+        let port =
+            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
+        assert!(!port.is_null(), "create Windows job completion port");
+        let port = unsafe { OwnedHandle::from_raw_handle(port) };
+        let association = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionKey: port.as_raw_handle(),
+            CompletionPort: port.as_raw_handle(),
+        };
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.handle,
+                JobObjectAssociateCompletionPortInformation,
+                std::ptr::from_ref(&association).cast(),
+                std::mem::size_of_val(&association) as u32,
+            )
+        };
+        assert_ne!(ok, 0, "associate Windows job completion port");
+        job.memory_events = Some(port);
+        job.assign_pid(pid);
+        job
+    }
+
+    fn new_with_memory_limit(process_limit: Option<usize>) -> Self {
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         assert!(
             !handle.is_null(),
@@ -104,6 +141,12 @@ impl TestDaemonJob {
 
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Some(process_limit) = process_limit {
+            limits.BasicLimitInformation.LimitFlags |=
+                JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY;
+            limits.ProcessMemoryLimit = process_limit;
+            limits.JobMemoryLimit = 2 * process_limit;
+        }
         let ok = unsafe {
             SetInformationJobObject(
                 handle,
@@ -119,7 +162,51 @@ impl TestDaemonJob {
             panic!("failed to configure Windows test daemon job object");
         }
 
-        Self { handle }
+        Self {
+            handle,
+            memory_events: None,
+        }
+    }
+
+    pub(crate) fn process_memory_limit_hit(&self, pid: u32) -> bool {
+        let port = self.memory_events.as_ref().expect("capped job");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let mut message = 0;
+            let mut key = 0;
+            let mut process_id = std::ptr::null_mut();
+            let ok = unsafe {
+                GetQueuedCompletionStatus(
+                    port.as_raw_handle(),
+                    &mut message,
+                    &mut key,
+                    &mut process_id,
+                    100,
+                )
+            };
+            if ok != 0
+                && message == JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT
+                && process_id as usize == pid as usize
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn peak_process_memory(&self) -> usize {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "read Windows test daemon job memory");
+        info.PeakProcessMemoryUsed
     }
 
     fn assign_pid(&self, pid: u32) {
@@ -3777,13 +3864,11 @@ pub(crate) fn live_pid_trace_sid(tag: &str) -> String {
 /// Lets tests hold a mutating Git root open (the way an editor or a slow hook
 /// does) while other daemon work arrives for the same family. Blocking in
 /// `pre-commit` holds the root before it writes refs; `post-commit` after.
-#[cfg(not(windows))]
 pub(crate) struct BlockedTracedGit {
     child: Child,
     release_path: PathBuf,
 }
 
-#[cfg(not(windows))]
 impl BlockedTracedGit {
     /// Spawns `git commit -m <message>` in `working_dir`, tagged with
     /// `git-ai.testSyncSession=<session>` so its completion can be synced
@@ -3796,8 +3881,6 @@ impl BlockedTracedGit {
         session: &str,
         message: &str,
     ) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-
         let hooks_dir = repo
             .test_home_path()
             .join(format!("blocked-hooks-{session}"));
@@ -3805,17 +3888,27 @@ impl BlockedTracedGit {
         let started_path = hooks_dir.join("started");
         let release_path = hooks_dir.join("release");
         let hook_path = hooks_dir.join(hook);
+        let shell_path = |path: &Path| {
+            let path = path.to_string_lossy();
+            #[cfg(windows)]
+            let path = git_ai::utils::normalize_to_posix(&path);
+            format!("'{}'", path.replace('\'', "'\\''"))
+        };
         fs::write(
             &hook_path,
             format!(
-                "#!/bin/sh\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n",
-                started_path.display(),
-                release_path.display()
+                "#!/bin/sh\ntouch {}\nwhile [ ! -e {} ]; do sleep 0.05; done\n",
+                shell_path(&started_path),
+                shell_path(&release_path)
             ),
         )
         .expect("write blocking hook");
-        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755))
-            .expect("chmod blocking hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755))
+                .expect("chmod blocking hook");
+        }
 
         let mut command = Command::new(real_git_executable());
         command
@@ -3866,7 +3959,6 @@ impl BlockedTracedGit {
     }
 }
 
-#[cfg(not(windows))]
 impl Drop for BlockedTracedGit {
     fn drop(&mut self) {
         if fs::write(&self.release_path, b"").is_err() {
